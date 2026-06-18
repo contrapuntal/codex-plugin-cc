@@ -141,10 +141,16 @@ markers and must be preserved. The plugin file *set* is identical between stock 
 only contents differ, so this is an exact mirror.)
 
 **Important deployment facts:**
-- **Version is unchanged: `1.0.4`.** The overlay did not bump the version, so `/plugin` shows
-  `codex v1.0.4` whether stock or patched — the version string does **not** distinguish them.
-  To verify the patched build is on disk, grep for a marker, e.g.
-  `grep -l markDeadPidJobFailed ~/.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/lib/job-control.mjs`.
+- **Version: `1.0.5-fixes.1`** (bumped 2026-06-18 from stock `1.0.4` via `scripts/bump-version.mjs`).
+  This is the visible "patched build is loaded" marker: `package.json`, `package-lock.json`,
+  `plugin.json`, and `marketplace.json` all carry it; the overlaid install manifest reads it; and
+  the install record (`installed_plugins.json` → `plugins["codex@openai-codex"][0].version`) was
+  updated to match so `/plugin` displays it. The pre-release tag keeps it distinguishable from a
+  real upstream release and, being `> 1.0.4`, stops `/plugin update` from "upgrading" back to stock.
+  The install **directory** is still named `…/codex/1.0.4/` (cosmetic — `installPath` points there
+  and loads fine). Pre-bump record backed up at `~/proj/installed_plugins.json.bak-pre-versionbump`.
+  (To confirm the patched *code* on disk independent of the version: `grep -l markDeadPidJobFailed
+  ~/.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/lib/job-control.mjs`.)
 - **Restart Claude Code to fully load it.** Plugins' command/agent/skill/hook *definitions* are
   read at startup; sessions running at overlay time still hold stock definitions. (Note: the
   `.mjs` scripts are executed from disk at run time, so even a pre-overlay session already runs
