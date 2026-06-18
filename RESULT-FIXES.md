@@ -1,0 +1,184 @@
+# codex-plugin-cc — "fails to return results" fix set (local patch)
+
+**Status:** local, unpushed patch set applied on top of upstream `openai/codex-plugin-cc` v1.0.4.
+**Created:** 2026-06-17
+**Author of patch set:** local (community PRs cherry-picked from upstream, not maintainer-reviewed).
+**Base:** `main` @ `807e03a` ("bump plugin version to 1.0.4 (#244)") — the last commit merged upstream (nothing has merged to `main` since 2026-04-18).
+**Branch:** `apply-result-fixes` in worktree `/home/yangaar/proj/codex-plugin-cc-applyfixes`.
+**Claude Code at time of work:** 2.1.179.
+
+---
+
+## 1. Why this exists
+
+The plugin (`/codex:review`, `/codex:adversarial-review`, `/codex:rescue`, `/codex:status`,
+`/codex:result`, `/codex:cancel`) delegates work to Codex and runs jobs in the background.
+Users repeatedly hit **"the result never comes back"**: a job (often `--background`) ends up
+stuck reporting *"still running"* forever, returns empty/stale output, hangs, or the session
+won't end because the broker shutdown hangs.
+
+Diagnosis traced this to a small number of concrete code-level defects (Section 2). Upstream
+has a large backlog of fix PRs for them, but **none were merged** (repo merged nothing since
+2026-04-18). This patch set applies five of those PRs locally so the shipped 1.0.4 actually
+returns results.
+
+---
+
+## 2. Failure modes (root causes)
+
+All verified against the stock 1.0.4 source. The unifying defect: **a job's status is only
+ever written by the process that runs it** (`running` at start, `completed`/`failed` at end),
+and **nothing else reconciles it** — no PID-liveness check, no watchdog, no timeout. So if that
+process dies, is reaped, or hangs between the two writes, the job is frozen at `running`
+permanently. Four distinct bugs all surface identically as *"still running" forever*.
+
+| # | Failure mode | Where | User-visible symptom | Category |
+|---|---|---|---|---|
+| F1 | **SessionEnd deletes finished results.** `cleanupSessionJobs` filters out *every* job for the ending session — including `completed` ones — and `saveState` unlinks their files. | `scripts/session-lifecycle-hook.mjs` `cleanupSessionJobs()` (the `jobs.filter(job => job.sessionId !== sessionId)` removes completed jobs too; only `queued`/`running` get a process kill) | `/codex:result` → "No finished Codex jobs found"; result that existed seconds earlier is gone, esp. when fetched from a new session | state-file / lifecycle |
+| F2 | **`review --background` has no real detach.** `handleReviewCommand` has no `if (options.background)` branch — it always calls `runForegroundCommand`. Unlike `handleTask`, there is no detached worker; backgrounding relies entirely on Claude obeying the command `.md`'s `Bash(run_in_background:true)`. | `scripts/codex-companion.mjs` `handleReviewCommand` (vs `handleTask` → `options.background` → `enqueueBackgroundTask` → `spawnDetachedTaskWorker`) | review backgrounded in a turn that ends → completion write never happens → stuck `running` | prompt-dependency / lifecycle race |
+| F3 | **No liveness reconciliation → permanent zombie `running`.** Detached `task` workers run with `stdio:"ignore"` (errors invisible) and only write a terminal status at the very end. If SIGKILL'd / OOM'd / reaped (incl. by the SessionEnd hook), the job freezes at `running`. Nothing flips a dead PID to `failed`. | `scripts/lib/job-control.mjs` (a `status==="running"` job was treated active forever; no `process.kill(pid,0)` probe anywhere) + `spawnDetachedTaskWorker` `stdio:"ignore"` | `/codex:status` shows "running" forever; `/codex:result` → "is still running" indefinitely | lifecycle / missing liveness |
+| F4 | **Broker / app-server lifecycle leak + shutdown hang.** No parent-death watcher in `app-server-broker.mjs` (brokers outlive their spawner — see `KNOWN_ISSUES.md`). `sendBrokerShutdown` had no timeout, so the SessionEnd hook could hang. A half-dead reused broker can pass the readiness ping then drop mid-turn → result written as a terse `failed` with no payload, or never written. | `scripts/lib/broker-lifecycle.mjs`, `scripts/app-server-broker.mjs` | session won't end / hangs at shutdown; or terse `failed` with no Codex output; orphaned broker+app-server processes accumulate | broker lifecycle / socket |
+| F5 | **`/codex:rescue` returns a fabricated stub / empty output.** The rescue subagent could return a forwarder stub ("running in background…") or nothing instead of the real Codex result, because the agent prompt allowed answering without invoking the companion Bash call. | `agents/codex-rescue.md` (prompt contract) | rescue "succeeds" but the user gets a stub or empty reply, never the actual Codex output | prompt-contract |
+
+(Inferred-completion races and strict-`JSON.parse` of structured review output are adjacent
+contributors but were out of scope for this set.)
+
+---
+
+## 3. Patches applied (the five PRs) and why
+
+Chosen as **one PR per failure mode with minimal mutual conflict**. The hot file is
+`scripts/lib/codex.mjs` (`captureTurn`) — several candidate PRs rewrite it, so exactly one
+(#184) was allowed to "own" it; everything else lives on disjoint files.
+
+| Order | PR | Title | Fixes | Why this one | Files touched |
+|---|---|---|---|---|---|
+| 1 | **#300** | bound `sendBrokerShutdown` / SessionEnd hang | F4 (shutdown hang) | Smallest/tightest fix; bounds shutdown to a timeout and resolves on expiry so SessionEnd can't hang. Independent third-party repro. | `scripts/lib/broker-lifecycle.mjs` (`sendBrokerShutdown`) |
+| 2 | **#343** | clean up stale brokers + lock state updates | F4 (stale brokers) + state-clobber races | Adds PID-identity validation before killing a broker (`isExpectedBrokerProcess`) and a cross-process state lock (`withStateLock`) so concurrent `/codex:*` runs don't corrupt `state.json`. Touches a *different* function in `broker-lifecycle.mjs` than #300. | `scripts/lib/broker-lifecycle.mjs` (`teardownBrokerSession`), `scripts/lib/state.mjs` |
+| 3 | **#184** | captureTurn timeout + dead-PID reconcile | **F3 (primary)** + F2 mitigation + turn hangs | The broadest, freshest captureTurn PR. Adds `markDeadPidJobFailed` + `reconcileIfDead` called on **every status/result read** (a single status query surfaces a dead worker — no polling watcher needed), a wall-clock `runTrackedJob` timeout, and a broker exit-subscription. **Deliberately doubles as the liveness fix**, so #373 was *not* needed (avoids two competing reconcilers in the same files). | `scripts/lib/codex.mjs`, `scripts/lib/job-control.mjs`, `scripts/lib/tracked-jobs.mjs`, `scripts/lib/process.mjs`, `scripts/app-server-broker.mjs` |
+| 4 | **#319** | rescue: require Bash invocation unconditionally | F5 | Minimal, surgical prompt-contract fix: the rescue agent MUST invoke the companion Bash call exactly once and may never fabricate a Codex reply. Zero source-file collision. | `agents/codex-rescue.md` |
+| 5 | **#355** | keep background jobs alive across SessionEnd | F1 (partial) + F3 (don't kill live bg work) | Tags jobs `background:true`; SessionEnd cleanup **skips** them and **defers** broker shutdown, so a backgrounded job isn't deleted/killed before it can return. | `scripts/session-lifecycle-hook.mjs`, `scripts/codex-companion.mjs` |
+
+### Why these and not the others
+- **#373 / #361 dropped** — both compete with #184 for `captureTurn`; taking more than one forces resolving overlapping logic in the same files for no extra coverage. #184 is the most complete single owner.
+- **#261, #243 dropped** — strict subsets of #184. (#243's "clean final-answer-then-disconnect = success" nuance is worth porting into #184 later.)
+- **#225, #218, #297 dropped** — liveness fixes superseded by #184; #218 additionally treats `EPERM` as "dead" (can reap a *live* job).
+- **#216, #293 dropped** — conflicting/`DIRTY` with `main` and effectively abandoned.
+- **#249 dropped** — near-duplicate of #319 (edits the same lines).
+- **#346 dropped** — adjacent but 16 files / no CI; too risky.
+
+### Optional upgrades not taken (candidates for later)
+- **#296** — the only PR in the backlog with **green CI + real tests** (repo CONTRIBUTOR). Fixes rescue more deeply (adds `task --stdin` to bypass shell-quoting corruption). Collides with #184 on `codex.mjs` and with #355 on `codex-companion.mjs`; would need conflict resolution. Consider swapping it in for / stacking it on #319.
+- **#372** — routes foreground tasks through the detached worker so a >10-min turn survives the Bash 600s ceiling. Needs rebase over #355's `enqueueBackgroundTask` rename; has an unresolved stderr-leak review note (`startsWith("[")` heuristic).
+
+---
+
+## 4. Residual gap (NOT fixed by this set)
+
+**F1 is only partially closed.** #355 spares only `background:true` jobs from SessionEnd
+cleanup. An *un-tagged foreground* `completed` job is still purged on session end, and a
+no-reference `/codex:result` in a *new* session still filters to the current `sessionId`
+(so a prior session's result needs an explicit task-id). If full closure is wanted, add a
+one-line guard in `cleanupSessionJobs` so the `saveState` filter never drops `completed`/
+`failed` jobs (only kill/clear active ones). Not applied here — kept as a known follow-up.
+
+---
+
+## 5. How it was applied
+
+- Created a git worktree off committed `main` (807e03a) so the user's checkout + its WIP stayed untouched:
+  `git -C ~/proj/codex-plugin-cc worktree add -b apply-result-fixes <worktree> 807e03a`
+- Fetched each PR head (`git fetch origin pull/<N>/head:pr-<N>`) and merged them `--no-ff` in the order above.
+- **Only one conflict across all five:** #300 and #343 both *created* `tests/broker-lifecycle.test.mjs` (add/add). Resolved by unioning — deduped imports, kept all tests from both PRs. The source files merged cleanly (broker-lifecycle PRs vs #184's job/codex files are disjoint).
+
+Resulting first-parent history (`main..HEAD`):
+
+```
+18d33fe apply #355: keep background jobs alive across SessionEnd
+35130e4 apply #319: rescue requires Bash invocation, stop fabricated output
+98b3947 apply #184: captureTurn timeout + dead-PID job reconcile + broker exit-sub
+b942bba apply #343: PID-validate brokers + state lock
+4da4e33 apply #300: bound sendBrokerShutdown / SessionEnd hang
+```
+
+Net diff vs `main`: 17 files changed, +1323 / −31.
+
+---
+
+## 6. Verification
+
+- **Baseline (clean `main`):** 86/86 tests pass. (An apparent failure of `resolveStateDir uses a temp-backed per-workspace directory` was an artifact of running inside a live Claude Code session — `CLAUDE_PLUGIN_DATA` was exported into the env; the test passes with plugin env vars unset. Always run the suite with `CLAUDE_PLUGIN_DATA`/`CLAUDE_PLUGIN_ROOT`/`CODEX_COMPANION_SESSION_ID`/`CLAUDE_CODE_SESSION_ID` unset.)
+- **After all five PRs:** **107/107 pass** (the PRs added 21 tests, all green), exit 0.
+  Run with: `node --test tests/*.test.mjs` (env vars above unset).
+- **End-to-end smoke of the headline fix (F3):** seeded a job stuck on `running` with a
+  genuinely-dead worker PID, then ran the *real* `codex-companion.mjs status` and `result`
+  CLI. Result: the job was reconciled `running → failed` **on disk**, `/codex:status` listed
+  it under "Latest finished … failed", and `/codex:result` **returned** the message
+  `"Tracked process PID <n> exited unexpectedly without writing a terminal status."` —
+  instead of the old permanent "still running" hang.
+
+---
+
+## 7. Deployment (overlay onto the live Claude Code install)
+
+Claude Code loads the plugin from `~/.claude/plugins/cache/openai-codex/codex/1.0.4/` (per
+`installed_plugins.json` → `installPath`; recorded `gitCommitSha` 807e03a), which is a **plain
+file copy, not a git checkout**. The patch was applied by overlaying the worktree's
+`plugins/codex/` over that path:
+
+```
+rsync -a --exclude='.in_use' \
+  /home/yangaar/proj/codex-plugin-cc-applyfixes/plugins/codex/ \
+  /home/yangaar/.claude/plugins/cache/openai-codex/codex/1.0.4/
+```
+
+(`--exclude='.in_use'`, no `--delete` — `.in_use/` holds Claude Code's per-session refcount
+markers and must be preserved. The plugin file *set* is identical between stock and patched;
+only contents differ, so this is an exact mirror.)
+
+**Important deployment facts:**
+- **Version is unchanged: `1.0.4`.** The overlay did not bump the version, so `/plugin` shows
+  `codex v1.0.4` whether stock or patched — the version string does **not** distinguish them.
+  To verify the patched build is on disk, grep for a marker, e.g.
+  `grep -l markDeadPidJobFailed ~/.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/lib/job-control.mjs`.
+- **Restart Claude Code to fully load it.** Plugins' command/agent/skill/hook *definitions* are
+  read at startup; sessions running at overlay time still hold stock definitions. (Note: the
+  `.mjs` scripts are executed from disk at run time, so even a pre-overlay session already runs
+  the patched scripts when a `/codex:*` command or hook fires — but a restart is the reliable
+  way to load everything.)
+- **A future `/plugin update` (or marketplace refresh) can silently overwrite the overlay** back
+  to upstream 1.0.4. Symptom of reversion: results start hanging again. Re-apply the overlay.
+
+**Restore stock 1.0.4** (backup taken before overlay):
+
+```
+tar -xzf /home/yangaar/proj/codex-stock-1.0.4-backup.tar.gz \
+  -C /home/yangaar/.claude/plugins/cache/openai-codex/codex/
+```
+
+(or `/plugin uninstall codex@openai-codex` then reinstall).
+
+---
+
+## 8. Caveats / risk
+
+- These are **unreviewed community PRs** (no maintainer review; only #296 — not applied — had
+  CI). Applied at our own risk. Exercise real `/codex:rescue --background` →
+  `/codex:status` → `/codex:result` round-trips before trusting it for load-bearing work.
+- Nothing is pushed; the branch and overlay are **local only**.
+- Upstream may eventually merge equivalents (or different fixes); revisit
+  `openai/codex-plugin-cc` before assuming this is still the best set.
+
+---
+
+## 9. Artifacts / references
+
+- **Worktree / branch:** `/home/yangaar/proj/codex-plugin-cc-applyfixes` @ `apply-result-fixes`
+  (off `main` 807e03a). Branch refs live in `~/proj/codex-plugin-cc/.git`, so the branch
+  (and this doc) survive in git even if the worktree dir is removed.
+- **Stock backup:** `/home/yangaar/proj/codex-stock-1.0.4-backup.tar.gz`
+- **Live install path:** `~/.claude/plugins/cache/openai-codex/codex/1.0.4/`
+- **Applied PRs:** #300, #343, #184, #319, #355 (upstream `openai/codex-plugin-cc`).
+- **Key dropped/alt PRs:** #373, #361, #296, #372, #261, #243, #225, #218, #297, #216, #293, #249, #346.
+- **Related upstream issues (still open at time of writing):** #222/#164/#202/#264 (zombie running), #183/#268 (captureTurn hang), #277 (bg review hang), #367 (worktree queued), #324/#350 (rescue stub/empty), #108/#163/#193/#286/#288 (broker leak/shutdown hang).
+- **Upstream `KNOWN_ISSUES.md`** documents the broker/app-server leak (F4 background).
