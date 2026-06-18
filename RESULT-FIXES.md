@@ -1,7 +1,7 @@
 # codex-plugin-cc — "fails to return results" fix set (local patch)
 
 **Status:** local, unpushed patch set applied on top of upstream `openai/codex-plugin-cc` v1.0.4.
-**Created:** 2026-06-17
+**Created:** 2026-06-17 (updated 2026-06-18: added **#372** + made `/codex:rescue` default to background after a live foreground-rescue silent death — see §10)
 **Author of patch set:** local (community PRs cherry-picked from upstream, not maintainer-reviewed).
 **Base:** `main` @ `807e03a` ("bump plugin version to 1.0.4 (#244)") — the last commit merged upstream (nothing has merged to `main` since 2026-04-18).
 **Branch:** `apply-result-fixes` in worktree `/home/yangaar/proj/codex-plugin-cc-applyfixes`.
@@ -58,6 +58,7 @@ Chosen as **one PR per failure mode with minimal mutual conflict**. The hot file
 | 3 | **#184** | captureTurn timeout + dead-PID reconcile | **F3 (primary)** + F2 mitigation + turn hangs | The broadest, freshest captureTurn PR. Adds `markDeadPidJobFailed` + `reconcileIfDead` called on **every status/result read** (a single status query surfaces a dead worker — no polling watcher needed), a wall-clock `runTrackedJob` timeout, and a broker exit-subscription. **Deliberately doubles as the liveness fix**, so #373 was *not* needed (avoids two competing reconcilers in the same files). | `scripts/lib/codex.mjs`, `scripts/lib/job-control.mjs`, `scripts/lib/tracked-jobs.mjs`, `scripts/lib/process.mjs`, `scripts/app-server-broker.mjs` |
 | 4 | **#319** | rescue: require Bash invocation unconditionally | F5 | Minimal, surgical prompt-contract fix: the rescue agent MUST invoke the companion Bash call exactly once and may never fabricate a Codex reply. Zero source-file collision. | `agents/codex-rescue.md` |
 | 5 | **#355** | keep background jobs alive across SessionEnd | F1 (partial) + F3 (don't kill live bg work) | Tags jobs `background:true`; SessionEnd cleanup **skips** them and **defers** broker shutdown, so a backgrounded job isn't deleted/killed before it can return. | `scripts/session-lifecycle-hook.mjs`, `scripts/codex-companion.mjs` |
+| 6 | **#372** *(added 2026-06-18)* | run foreground task in a detached worker | **F6** (foreground task killed when the launching agent exits) | Routes the *foreground* task path through `enqueueDetachedTask` + an observer that polls the log. The Codex run lives in an OS-detached worker that survives the turn/subagent ending and Claude Code's 10-min Bash ceiling, so it can't die silently mid-run; result stays retrievable via `/codex:result`. Worker is also tagged `background:true`, so #355 protects it from SessionEnd. | `scripts/codex-companion.mjs`, `scripts/lib/job-control.mjs` |
 
 ### Why these and not the others
 - **#373 / #361 dropped** — both compete with #184 for `captureTurn`; taking more than one forces resolving overlapping logic in the same files for no extra coverage. #184 is the most complete single owner.
@@ -69,7 +70,7 @@ Chosen as **one PR per failure mode with minimal mutual conflict**. The hot file
 
 ### Optional upgrades not taken (candidates for later)
 - **#296** — the only PR in the backlog with **green CI + real tests** (repo CONTRIBUTOR). Fixes rescue more deeply (adds `task --stdin` to bypass shell-quoting corruption). Collides with #184 on `codex.mjs` and with #355 on `codex-companion.mjs`; would need conflict resolution. Consider swapping it in for / stacking it on #319.
-- **#372** — routes foreground tasks through the detached worker so a >10-min turn survives the Bash 600s ceiling. Needs rebase over #355's `enqueueBackgroundTask` rename; has an unresolved stderr-leak review note (`startsWith("[")` heuristic).
+- **#372 — APPLIED 2026-06-18** (see §10). The stderr-leak review note no longer applies: the current #372 head filters streamed progress via `isStreamableProgressLine()` (an allowlist in `job-control.mjs`) and renders the result body on stdout, instead of the old `startsWith("[")` heuristic.
 
 ---
 
@@ -94,6 +95,9 @@ one-line guard in `cleanupSessionJobs` so the `saveState` filter never drops `co
 Resulting first-parent history (`main..HEAD`):
 
 ```
+257fe66 rescue: default to background (detached worker survives turn end)   # added 2026-06-18
+0c38488 apply #372: run foreground task in detached worker (survive turn/agent end)  # added 2026-06-18
+9163211 docs: RESULT-FIXES.md
 18d33fe apply #355: keep background jobs alive across SessionEnd
 35130e4 apply #319: rescue requires Bash invocation, stop fabricated output
 98b3947 apply #184: captureTurn timeout + dead-PID job reconcile + broker exit-sub
@@ -101,7 +105,7 @@ b942bba apply #343: PID-validate brokers + state lock
 4da4e33 apply #300: bound sendBrokerShutdown / SessionEnd hang
 ```
 
-Net diff vs `main`: 17 files changed, +1323 / −31.
+Net diff vs `main`: 21 files changed, +1824 / −54 (the 2026-06-18 round added #372 + the rescue-default change).
 
 ---
 
@@ -178,7 +182,62 @@ tar -xzf /home/yangaar/proj/codex-stock-1.0.4-backup.tar.gz \
   (and this doc) survive in git even if the worktree dir is removed.
 - **Stock backup:** `/home/yangaar/proj/codex-stock-1.0.4-backup.tar.gz`
 - **Live install path:** `~/.claude/plugins/cache/openai-codex/codex/1.0.4/`
-- **Applied PRs:** #300, #343, #184, #319, #355 (upstream `openai/codex-plugin-cc`).
-- **Key dropped/alt PRs:** #373, #361, #296, #372, #261, #243, #225, #218, #297, #216, #293, #249, #346.
+- **Applied PRs:** #300, #343, #184, #319, #355, **#372** (upstream `openai/codex-plugin-cc`).
+- **Key dropped/alt PRs:** #373, #361, #296, #261, #243, #225, #218, #297, #216, #293, #249, #346.
 - **Related upstream issues (still open at time of writing):** #222/#164/#202/#264 (zombie running), #183/#268 (captureTurn hang), #277 (bg review hang), #367 (worktree queued), #324/#350 (rescue stub/empty), #108/#163/#193/#286/#288 (broker leak/shutdown hang).
 - **Upstream `KNOWN_ISSUES.md`** documents the broker/app-server leak (F4 background).
+
+---
+
+## 10. Follow-up round (2026-06-18): #372 + rescue default-to-background
+
+### Trigger
+A live `/codex:rescue` "2nd opinion" (adversarial review of a WoA hardware conclusion) died
+silently mid-investigation: the job sat at `status: running` with a **dead** worker PID, log
+frozen on read-only commands with no final answer and **no error trailer**. A second rescue died
+the same way; a third (whose launcher stayed alive to completion) succeeded.
+
+### F6 — foreground task killed when the launching agent exits
+The rescue was a **foreground** task (`bg=None`, ~12 ms created→started = the
+`runForegroundCommand` path, **no** detached worker) launched by a Claude **subagent** via a
+background Bash. The subagent finished its turn and exited before Codex completed. Because the
+companion process and its `codex app-server` child were in the subagent's process tree (not
+OS-detached), they were reaped by signal on agent/session teardown
+(`cleanupSessionJobs → terminateProcessTree` and/or plain process-tree reaping). Signal-death
+writes no terminal status → frozen `running` forever.
+
+**Why the original five didn't cover it:** #355 protects only `background:true` jobs (this was
+foreground/untagged); #184 reconcile is lazy (fires on `/codex:status`/`/codex:result` read) and
+only *reports* the death — it doesn't prevent it.
+
+### Remediation applied
+- **Reconciled the two stuck jobs** (`task-mqju0i2w` pid 24450, `task-mqjuv03q` pid 32295) by
+  calling the patched `markDeadPidJobFailed` against the live state → both flipped
+  `running → failed`, so `/codex:result` returns a clean failure instead of hanging. Surgical:
+  liveness-guarded, did not touch the live broker or any alive job.
+- **Applied #372** — foreground tasks now run in a detached worker (`enqueueDetachedTask` +
+  `observeDetachedTask` polling). The run survives the launching agent/turn ending and the 10-min
+  Bash ceiling → no more silent death; result stays retrievable via `/codex:result`. Merge had a
+  single conflict in `enqueueDetachedTask`'s queued record: kept #355's `background: true` tag
+  **and** #372's `pid: null` (worker pid is recorded post-spawn). The dossier's stderr-leak note
+  was already resolved in the current #372 head (filters via the `isStreamableProgressLine()`
+  allowlist in `job-control.mjs`, not the old `startsWith("[")` heuristic).
+- **`/codex:rescue` now defaults to background** (`commands/rescue.md`): the detached run survives
+  the turn; retrieve via `/codex:status` + `/codex:result`. Use `--wait` to block until done.
+  (`agents/codex-rescue.md` keeps its nuanced "foreground for small/bounded, background for
+  complex/long" heuristic — now safe either way because of #372.)
+
+### Verification
+Full suite **109/109**, stable across repeated runs. The one failure seen during this round was
+`commands.test.mjs` pinning the old "default to foreground" prose — updated to "default to
+background" to match the deliberate behavior change (test correctly caught it).
+
+### Separate issue spotted (not the cause)
+Codex plugin state is being written under the **copilot** plugin's data dir
+(`…/data/copilot-github-copilot/state/…`) — `CLAUDE_PLUGIN_DATA` resolves to copilot's directory
+for codex. Self-consistent (reconcile still works), but a cross-plugin env bleed worth watching.
+
+### Overlay status
+The worktree build is green but was **NOT re-overlaid** onto the live install during this round —
+**held because a separate codex session was running and must not be interrupted.** Re-run the §7
+overlay (rsync) once the live session is clear, then restart Claude Code.
