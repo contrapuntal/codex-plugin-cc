@@ -238,6 +238,20 @@ Codex plugin state is being written under the **copilot** plugin's data dir
 for codex. Self-consistent (reconcile still works), but a cross-plugin env bleed worth watching.
 
 ### Overlay status
-The worktree build is green but was **NOT re-overlaid** onto the live install during this round —
-**held because a separate codex session was running and must not be interrupted.** Re-run the §7
-overlay (rsync) once the live session is clear, then restart Claude Code.
+**Overlaid onto the live install on 2026-06-18** once the separate codex session was confirmed
+clear (held until then, to not interrupt the running run). Install verified byte-identical to the
+patched worktree; markers `observeDetachedTask`/`enqueueDetachedTask` (#372), rescue
+`default to background`, and `markDeadPidJobFailed` (#184) all present; a status→result smoke on
+the live install reconciles a dead-PID job correctly. **Restart Claude Code** to load the new
+command/agent definitions (the rescue default-background is a command-definition change loaded at
+startup; the #372 `.mjs` changes already run live from disk for new task invocations).
+
+### ⚠️ Operational note: the test suite leaks codex processes
+`node --test tests/*.test.mjs` spawns fake-codex `app-server` processes into
+`/tmp/codex-plugin-test-*` (and state dirs under the plugin data dir) that are **not reaped** —
+the exact leak in `KNOWN_ISSUES.md`. Running the suite repeatedly during this work left **361
+leaked `node` processes + ~880 stale sandbox dirs**, since cleaned up. After running the suite,
+reap them safely with a **PID + `comm=node` filtered** kill (NOT `pkill -f 'codex-plugin-test'`,
+which self-matches the killing shell's own command line and dies mid-run), then
+`rm -rf /tmp/codex-plugin-test-*` and the `codex-plugin-test-*` dirs under the plugin data dir.
+Leave any real workspace broker (`cxc-*` with a live `--cwd`) untouched.
