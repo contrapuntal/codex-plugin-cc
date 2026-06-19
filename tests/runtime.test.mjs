@@ -1736,7 +1736,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("session end fully cleans up jobs for the ending session", async (t) => {
+test("session end retains terminal job records but purges still-running jobs for the ending session", async (t) => {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -1836,11 +1836,24 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   });
 
   assert.equal(result.status, 0, result.stderr);
+  // Other-session job is untouched.
   assert.equal(fs.existsSync(otherSessionLog), true);
   assert.equal(fs.existsSync(otherJobFile), true);
+  // GAP 1: a terminal (completed) job for the ending session is RETAINED so its
+  // result stays retrievable via `/codex:result <id>` after the session ends.
+  assert.equal(fs.existsSync(completedJobFile), true);
+  assert.equal(fs.existsSync(completedLog), true);
+  // A still-running job for the ending session is killed and its record purged.
+  assert.equal(fs.existsSync(runningJobFile), false);
+  assert.equal(fs.existsSync(runningLog), false);
   assert.deepEqual(
     fs.readdirSync(path.dirname(otherJobFile)).sort(),
-    [path.basename(otherJobFile), path.basename(otherSessionLog)].sort()
+    [
+      path.basename(otherJobFile),
+      path.basename(otherSessionLog),
+      path.basename(completedJobFile),
+      path.basename(completedLog)
+    ].sort()
   );
 
   await waitFor(() => {
@@ -1853,8 +1866,8 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   });
 
   const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.deepEqual(state.jobs.map((job) => job.id), ["review-other"]);
-  const otherJob = state.jobs[0];
+  assert.deepEqual(state.jobs.map((job) => job.id).sort(), ["review-completed", "review-other"]);
+  const otherJob = state.jobs.find((job) => job.id === "review-other");
   assert.equal(otherJob.logFile, otherSessionLog);
 });
 

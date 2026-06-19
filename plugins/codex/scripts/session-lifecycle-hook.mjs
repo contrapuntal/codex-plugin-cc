@@ -75,7 +75,20 @@ function cleanupSessionJobs(cwd, sessionId) {
 
   saveState(workspaceRoot, {
     ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId || job.background)
+    // Retain a job's record (and its .json/.log) past SessionEnd when:
+    //  - it belongs to another session, or
+    //  - it is a background job (explicitly dispatched to outlive its session), or
+    //  - it has reached a terminal state. A finished job's result must stay
+    //    retrievable via `/codex:result <id>` after the session that ran it ends;
+    //    purging it destroys the only durable proof the run happened (GAP 1).
+    jobs: state.jobs.filter(
+      (job) =>
+        job.sessionId !== sessionId ||
+        job.background ||
+        job.status === "completed" ||
+        job.status === "failed" ||
+        job.status === "cancelled"
+    )
   });
 }
 
