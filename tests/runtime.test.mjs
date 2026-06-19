@@ -1214,6 +1214,44 @@ test("review --background dispatches a detached worker whose result survives and
   assert.match(badAwait.stderr, /`--await` requires `--background`/);
 });
 
+test("adversarial-review --background also dispatches a detached worker whose result survives", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const env = buildEnv(binDir);
+
+  // The adversarial path takes focus text after the flags; it must detach too.
+  const launched = run(
+    "node",
+    [SCRIPT, "adversarial-review", "--background", "--json", "challenge the retry design"],
+    { cwd: repo, env }
+  );
+  assert.equal(launched.status, 0, launched.stderr);
+  const launchPayload = JSON.parse(launched.stdout);
+  assert.equal(launchPayload.status, "queued");
+  assert.ok(launchPayload.jobId, "background adversarial-review returns a job id");
+
+  const waited = run(
+    "node",
+    [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"],
+    { cwd: repo, env }
+  );
+  assert.equal(waited.status, 0, waited.stderr);
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed");
+
+  const result = run("node", [SCRIPT, "result", launchPayload.jobId, "--json"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const resultPayload = JSON.parse(result.stdout);
+  assert.equal(resultPayload.job.id, launchPayload.jobId);
+  assert.equal(resultPayload.job.status, "completed");
+});
+
 test("status shows phases, hints, and the latest finished job", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);

@@ -1109,9 +1109,17 @@ async function handleTaskWorker(argv) {
   }
 
   // The detached worker runs either a task or a review depending on the stored
-  // job's class. executeReviewRun re-resolves the review target and re-validates
-  // internally, so a review's stored request only carries the raw review params.
-  const isReview = storedJob.jobClass === "review";
+  // job's class. Dispatch explicitly and refuse an unknown/missing class rather
+  // than silently running it as a task. executeReviewRun re-resolves the review
+  // target and re-validates internally, so a review's stored request only carries
+  // the raw review params.
+  const jobClass = storedJob.jobClass;
+  if (jobClass !== "review" && jobClass !== "task") {
+    throw new Error(
+      `Stored job ${options["job-id"]} has an unrecognized jobClass "${jobClass ?? "<missing>"}"; cannot dispatch the detached worker.`
+    );
+  }
+  const isReview = jobClass === "review";
 
   const { logFile, progress } = createTrackedProgress(
     {

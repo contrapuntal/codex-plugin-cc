@@ -88,12 +88,15 @@ function pruneJobs(jobs) {
   const sorted = [...jobs].sort((left, right) =>
     String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? ""))
   );
-  // Never prune an active (queued/running) job: dropping its record strands it
-  // and can delete its eventual result. Keep all active jobs, then fill the rest
-  // of the MAX_JOBS budget with the newest terminal jobs.
+  // Prefer active (queued/running) jobs over terminal ones — dropping an active
+  // record strands it and can delete its eventual result — but still BOUND the
+  // total: keep the newest active jobs up to MAX_JOBS so unreconciled zombies
+  // can't grow state without limit (#184 reconcile flips dead ones to terminal on
+  // status/result reads), then fill the remaining budget with newest terminal jobs.
   const active = sorted.filter((job) => job.status === "queued" || job.status === "running");
   const terminal = sorted.filter((job) => job.status !== "queued" && job.status !== "running");
-  return [...active, ...terminal.slice(0, Math.max(0, MAX_JOBS - active.length))];
+  const keptActive = active.slice(0, MAX_JOBS);
+  return [...keptActive, ...terminal.slice(0, Math.max(0, MAX_JOBS - keptActive.length))];
 }
 
 function removeFileIfExists(filePath) {
