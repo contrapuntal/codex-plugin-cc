@@ -302,3 +302,21 @@ lifecycle concept.
 
 ### Confirmed sound by the review
 State writes are lock-protected (`withStateLock`/`updateState`/`upsertJob`); broker shutdown is bounded + PID-validated (#300/#343, no conflict); foreground `task` genuinely uses the detached-worker + observer path and shares the terminal-poll logic with `--await` (correct integration direction); no dangling `enqueueBackgroundTask` references.
+
+---
+
+## 12. Delta review of the fixes + deploy (2026-06-19)
+
+Codex re-reviewed the un-reviewed delta (`be050e3` the review-fixes + `d6e3459` the F2
+review-detach) read-only. **No BLOCKING**; it confirmed the earlier fixes sound (null-pid
+relaxation only fires from an observed-dead state PID; `resolveResultJob` reconcile keeps the
+active fallback; `cleanupSessionJobs` via `updateState` has no double-lock; review jobs carry
+`jobClass:"review"` and validate before enqueue). Three SHOULD-FIX applied (commit after
+`d6e3459`):
+- **bounded `pruneJobs`**: cap active jobs at MAX_JOBS too (was "keep all active" → unbounded if zombies never reconcile).
+- **explicit worker dispatch**: `handleTaskWorker` now throws on an unknown/missing `jobClass` instead of silently running a review as a task.
+- **adversarial-review `--background` test**: added (the feature claims both review types). Suite **117/117**.
+- NIT skipped: the internal worker is still named `task-worker` though it runs reviews (cosmetic; error messages are already generic).
+
+### Deployed
+Bumped to **`1.0.5-fixes.2`** and **re-overlaid onto the live install** (`~/.claude/plugins/cache/openai-codex/codex/1.0.4/`) on 2026-06-19 — byte-identical to the worktree, all markers present, `installed_plugins.json` updated to match (pre-bump record backed up at `~/proj/installed_plugins.json.bak-pre-fixes2`). No live codex run was interrupted. **Restart / `/reload-plugins`** to load the new command/agent definitions; the `.mjs` changes run from disk immediately. Only the broker-teardown leak (§11) remains tracked.
