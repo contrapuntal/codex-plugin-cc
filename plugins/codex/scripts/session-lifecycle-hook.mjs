@@ -13,7 +13,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, resolveStateFile, updateState } from "./lib/state.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -73,22 +73,26 @@ function cleanupSessionJobs(cwd, sessionId) {
     }
   }
 
-  saveState(workspaceRoot, {
-    ...state,
-    // Retain a job's record (and its .json/.log) past SessionEnd when:
-    //  - it belongs to another session, or
-    //  - it is a background job (explicitly dispatched to outlive its session), or
-    //  - it has reached a terminal state. A finished job's result must stay
-    //    retrievable via `/codex:result <id>` after the session that ran it ends;
-    //    purging it destroys the only durable proof the run happened (GAP 1).
-    jobs: state.jobs.filter(
+  // Apply the retention filter against the LATEST state under the state lock, so
+  // a detached worker that reaches a terminal state between the snapshot above
+  // and this write is not clobbered back to a stale `running` record
+  // (#343 state lock + #355/#372 workers that complete asynchronously).
+  //
+  // Retain a job's record (and its .json/.log) past SessionEnd when:
+  //  - it belongs to another session, or
+  //  - it is a background job (explicitly dispatched to outlive its session), or
+  //  - it has reached a terminal state. A finished job's result must stay
+  //    retrievable via `/codex:result <id>` after the session that ran it ends;
+  //    purging it destroys the only durable proof the run happened (GAP 1).
+  updateState(workspaceRoot, (latest) => {
+    latest.jobs = latest.jobs.filter(
       (job) =>
         job.sessionId !== sessionId ||
         job.background ||
         job.status === "completed" ||
         job.status === "failed" ||
         job.status === "cancelled"
-    )
+    );
   });
 }
 

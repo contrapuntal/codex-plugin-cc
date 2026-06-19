@@ -127,7 +127,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /--resume/);
   assert.match(agent, /--fresh/);
   assert.match(agent, /thin forwarding wrapper/i);
-  assert.match(agent, /prefer foreground for a small, clearly bounded rescue request/i);
+  assert.match(agent, /default to `task --background --await` \(the rescue command defaults to background\)/i);
   assert.match(agent, /If the user explicitly chose `--background`, call `task --background --await`/i);
   assert.match(agent, /If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Codex running for a long time, prefer `task --background --await`/i);
   assert.match(agent, /Use exactly one `Bash` call/i);

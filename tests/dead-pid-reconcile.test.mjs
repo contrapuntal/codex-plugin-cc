@@ -5,7 +5,8 @@ import { makeTempDir } from "./helpers.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
-  markDeadPidJobFailed
+  markDeadPidJobFailed,
+  resolveResultJob
 } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { ensureStateDir, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -193,4 +194,48 @@ test("buildStatusSnapshot surfaces a reconciled dead-pid job even when newer com
     snapshot.latestFinished?.id === "task-stale-running" ||
     snapshot.recent.some((job) => job.id === "task-stale-running");
   assert.ok(surfaced, "reconciled dead job must appear in latestFinished or recent");
+});
+
+test("resolveResultJob reconciles a running job with a dead PID instead of reporting 'still running'", () => {
+  const workspace = makeTempDir();
+  seedRunningJobWithDeadPid(workspace, "task-result-dead");
+
+  // Before the fix, /codex:result matched the running job and threw "still
+  // running" forever (a dead worker only surfaced via /codex:status). Now the
+  // result path reconciles dead PIDs first and returns the failed terminal job.
+  const { job } = resolveResultJob(workspace, "task-result-dead");
+  assert.equal(job.status, "failed");
+  assert.match(job.errorMessage ?? "", /exited unexpectedly/);
+});
+
+test("markDeadPidJobFailed reconciles a queued job whose job-file PID is null (worker died before booting)", () => {
+  const workspace = makeTempDir();
+  ensureStateDir(workspace);
+  const base = {
+    id: "task-queued-nullpid",
+    kind: "task",
+    kindLabel: "rescue",
+    title: "Codex Task",
+    workspaceRoot: workspace,
+    jobClass: "task",
+    summary: "queued",
+    createdAt: new Date(Date.now() - 60_000).toISOString(),
+    updatedAt: new Date(Date.now() - 60_000).toISOString(),
+    status: "queued",
+    phase: "queued",
+    background: true,
+    logFile: null,
+    ...(TEST_SESSION_ID ? { sessionId: TEST_SESSION_ID } : {})
+  };
+  // The job FILE keeps pid:null (written pre-spawn to avoid clobbering the
+  // worker's own status writes); the state index carries the worker PID (written
+  // post-spawn). Here the worker died before runTrackedJob rewrote the file.
+  writeJobFile(workspace, base.id, { ...base, pid: null });
+  upsertJob(workspace, { ...base, pid: DEAD_PID });
+
+  const reconciled = markDeadPidJobFailed(workspace, base.id, DEAD_PID);
+  assert.equal(reconciled, true);
+
+  const snapshot = buildSingleJobSnapshot(workspace, base.id);
+  assert.equal(snapshot.job.status, "failed");
 });

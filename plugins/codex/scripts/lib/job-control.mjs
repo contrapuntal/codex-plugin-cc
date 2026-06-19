@@ -38,10 +38,14 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
     return false;
   }
 
-  // Only overwrite if the PID still matches what we observed as dead. This
-  // guards against a job that legitimately restarted with a new PID between
-  // our liveness probe and the write.
-  if (latestJob.pid !== pid) {
+  // Only overwrite if the persisted PID still matches what we observed as dead.
+  // This guards against a job that legitimately restarted with a new PID between
+  // our liveness probe and the write. A queued detached job whose worker died
+  // before booting has a null job-file PID (the worker PID lives only in
+  // state.json, written post-spawn to avoid clobbering the worker's own status
+  // writes); accept that case so such jobs still reconcile instead of stranding
+  // `task --background --await` until timeout (#347 + queued-worker-death).
+  if (latestJob.pid != null && latestJob.pid !== pid) {
     return false;
   }
 
@@ -384,7 +388,13 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const rawJobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  // Reconcile dead-PID active jobs BEFORE deciding terminal-vs-active, so
+  // `/codex:result` surfaces a terminal result instead of reporting "still
+  // running" forever when the worker has died without writing a terminal status.
+  // The status read paths already reconcile; result must too (#184 + #347
+  // composition gap — a dead worker otherwise strands result until a status read).
+  const jobs = rawJobs.map((job) => reconcileIfDead(workspaceRoot, job));
   const selected = matchJobReference(
     jobs,
     reference,

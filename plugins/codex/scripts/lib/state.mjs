@@ -85,9 +85,15 @@ export function loadState(cwd) {
 }
 
 function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+  const sorted = [...jobs].sort((left, right) =>
+    String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? ""))
+  );
+  // Never prune an active (queued/running) job: dropping its record strands it
+  // and can delete its eventual result. Keep all active jobs, then fill the rest
+  // of the MAX_JOBS budget with the newest terminal jobs.
+  const active = sorted.filter((job) => job.status === "queued" || job.status === "running");
+  const terminal = sorted.filter((job) => job.status !== "queued" && job.status !== "running");
+  return [...active, ...terminal.slice(0, Math.max(0, MAX_JOBS - active.length))];
 }
 
 function removeFileIfExists(filePath) {

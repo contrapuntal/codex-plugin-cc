@@ -967,6 +967,13 @@ async function handleTask(argv) {
     }
   });
 
+  // `--await` only has meaning for a detached background task. Reject it on the
+  // foreground path rather than silently ignoring it (and the --timeout-ms /
+  // --poll-interval-ms that go with it).
+  if (options.await && !options.background) {
+    throw new Error("`--await` requires `--background` (it waits for a detached background task to reach a terminal state). For a foreground task, omit both flags.");
+  }
+
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
