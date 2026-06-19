@@ -1,7 +1,7 @@
 # codex-plugin-cc — "fails to return results" fix set (local patch)
 
 **Status:** local, unpushed patch set applied on top of upstream `openai/codex-plugin-cc` v1.0.4.
-**Created:** 2026-06-17 (updated 2026-06-18: added **#372** + made `/codex:rescue` default to background — see §10; updated 2026-06-19: GAP 1 retention guard, applied **#347** for verifiable delegation, and a Codex self-review pass with follow-up fixes — see §11)
+**Created:** 2026-06-17 (updated 2026-06-18: added **#372** + made `/codex:rescue` default to background — see §10; updated 2026-06-19: GAP 1 retention guard, applied **#347** for verifiable delegation, a Codex self-review pass with follow-up fixes, and closed the F2 review-detach residual — see §11)
 **Author of patch set:** local (community PRs cherry-picked from upstream, not maintainer-reviewed).
 **Base:** `main` @ `807e03a` ("bump plugin version to 1.0.4 (#244)") — the last commit merged upstream (nothing has merged to `main` since 2026-04-18).
 **Branch:** `apply-result-fixes` in worktree `/home/yangaar/proj/codex-plugin-cc-applyfixes`.
@@ -283,8 +283,21 @@ blocks on stdin — redirect `</dev/null`, the same hang upstream #274 fixes.)
 
 Tests added: `resolveResultJob` reconcile + queued null-pid reconcile (`dead-pid-reconcile.test.mjs`).
 
-### Known residuals NOT fixed this round (tracked)
-- **`review`/`adversarial-review` `--background` is still NOT detached** (Codex rated BLOCKING). This is the original **F2**: `handleReviewCommand` always runs foreground and review jobs aren't tagged `background:true`, so a backgrounded review still dies if its turn is reaped. #372 only routed *tasks* through the detached worker. GAP 1 now at least retains a review job's record if it *did* finish. Proper fix = extend #372's detached-worker pattern to the review path (a real feature, not conflict-resolution). Until then prefer `--wait` for reviews. (Test gap: `runtime.test.mjs` "review accepts --background…" asserts foreground completion, not detached survival.)
+### F2 review-detach — FIXED (commit `d6e3459`, suite 116/116)
+The BLOCKING residual is now closed: `review`/`adversarial-review --background` routes through the
+same detached worker as tasks. `handleTaskWorker` dispatches on `jobClass` (review →
+`executeReviewRun`, which re-resolves the target + re-validates internally); `handleReviewCommand`
+gains a `--background` branch calling `enqueueDetachedTask` (which tags the job `background:true`,
+so #355 + the GAP 1 guard keep it across SessionEnd) plus `--await` (guarded by the same
+`--await`-requires-`--background` rule as tasks). The foreground / `--wait` path is unchanged
+(still inline `runForegroundCommand`). A backgrounded review now survives a reaped turn/session and
+stays retrievable via `/codex:status` + `/codex:result`. The old "review accepts --background" test
+(which asserted inline completion) was rewritten to assert detached dispatch → completion →
+retrieval + the `--await` guard. `runTrackedJob` already stores `result`/`rendered` jobClass-
+agnostically, so no rendering changes were needed. Reuses #372/#347 infra wholesale — no new
+lifecycle concept.
+
+### Known residuals still NOT fixed (tracked)
 - **Broker can leak if the dispatching session already ended** (SHOULD-FIX): #355 defers broker shutdown while background jobs are active, but a detached worker doesn't tear the broker down when it finishes and no later SessionEnd runs. Fix = worker-side broker shutdown when no active background jobs remain (same family as the `KNOWN_ISSUES.md` leak).
 
 ### Confirmed sound by the review
