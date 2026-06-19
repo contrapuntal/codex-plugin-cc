@@ -1,7 +1,7 @@
 # codex-plugin-cc — "fails to return results" fix set (local patch)
 
 **Status:** local, unpushed patch set applied on top of upstream `openai/codex-plugin-cc` v1.0.4.
-**Created:** 2026-06-17 (updated 2026-06-18: added **#372** + made `/codex:rescue` default to background after a live foreground-rescue silent death — see §10)
+**Created:** 2026-06-17 (updated 2026-06-18: added **#372** + made `/codex:rescue` default to background — see §10; updated 2026-06-19: GAP 1 retention guard, applied **#347** for verifiable delegation, and a Codex self-review pass with follow-up fixes — see §11)
 **Author of patch set:** local (community PRs cherry-picked from upstream, not maintainer-reviewed).
 **Base:** `main` @ `807e03a` ("bump plugin version to 1.0.4 (#244)") — the last commit merged upstream (nothing has merged to `main` since 2026-04-18).
 **Branch:** `apply-result-fixes` in worktree `/home/yangaar/proj/codex-plugin-cc-applyfixes`.
@@ -261,3 +261,31 @@ reap them safely with a **PID + `comm=node` filtered** kill (NOT `pkill -f 'code
 which self-matches the killing shell's own command line and dies mid-run), then
 `rm -rf /tmp/codex-plugin-test-*` and the `codex-plugin-test-*` dirs under the plugin data dir.
 Leave any real workspace broker (`cxc-*` with a live `--cwd`) untouched.
+
+---
+
+## 11. Codex self-review of the full stack + follow-up fixes (2026-06-19)
+
+Ran Codex (`codex exec --sandbox read-only`) against the patch set — a focused review (GAP 1 +
+#347) and a comprehensive review of the entire `807e03a..HEAD` stack, specifically hunting for
+bad INTERACTIONS between the independently-authored PRs. (Gotcha: backgrounded `codex exec`
+blocks on stdin — redirect `</dev/null`, the same hang upstream #274 fixes.)
+
+### Fixed in commit `be050e3` (suite 116/116)
+| Sev (Codex) | Finding | Fix |
+|---|---|---|
+| BLOCKING | `/codex:result <id>` did not reconcile dead PIDs (`resolveResultJob`) — a dead worker read "still running" forever unless `/codex:status` ran first (#184 + #347 composition gap) | reconcile active candidates before the terminal-vs-active match (`lib/job-control.mjs`) |
+| BLOCKING | a queued detached worker that died before booting was unreconcilable — the job file kept `pid:null` (worker pid lives only in `state.json`), so `markDeadPidJobFailed`'s pid-match refused; stranded `--await` until timeout | accept a null job-file pid in `markDeadPidJobFailed`. (NOT writing the pid to the job file post-spawn — that would reintroduce a clobber race with the booting worker's own status write.) |
+| NIT | `task --await` without `--background` was silently ignored (and `--timeout-ms`/`--poll-interval-ms` parsed-but-unused) | reject `--await` without `--background` in `handleTask` |
+| SHOULD-FIX | `cleanupSessionJobs` wrote a stale state snapshot back, clobbering a worker that completed mid-cleanup | route the retention filter through `updateState` (lock + fresh load) instead of `loadState`+`saveState` |
+| SHOULD-FIX | `MAX_JOBS` pruning could delete a still-active job (or its pending result) when 50 newer jobs arrive | status-aware `pruneJobs`: always keep active jobs, cap terminal separately |
+| SHOULD-FIX | `rescue.md` (default background) contradicted `agents/codex-rescue.md` (prefer foreground for small) | align the agent's no-flag default to `task --background --await` |
+
+Tests added: `resolveResultJob` reconcile + queued null-pid reconcile (`dead-pid-reconcile.test.mjs`).
+
+### Known residuals NOT fixed this round (tracked)
+- **`review`/`adversarial-review` `--background` is still NOT detached** (Codex rated BLOCKING). This is the original **F2**: `handleReviewCommand` always runs foreground and review jobs aren't tagged `background:true`, so a backgrounded review still dies if its turn is reaped. #372 only routed *tasks* through the detached worker. GAP 1 now at least retains a review job's record if it *did* finish. Proper fix = extend #372's detached-worker pattern to the review path (a real feature, not conflict-resolution). Until then prefer `--wait` for reviews. (Test gap: `runtime.test.mjs` "review accepts --background…" asserts foreground completion, not detached survival.)
+- **Broker can leak if the dispatching session already ended** (SHOULD-FIX): #355 defers broker shutdown while background jobs are active, but a detached worker doesn't tear the broker down when it finishes and no later SessionEnd runs. Fix = worker-side broker shutdown when no active background jobs remain (same family as the `KNOWN_ISSUES.md` leak).
+
+### Confirmed sound by the review
+State writes are lock-protected (`withStateLock`/`updateState`/`upsertJob`); broker shutdown is bounded + PID-validated (#300/#343, no conflict); foreground `task` genuinely uses the detached-worker + observer path and shares the terminal-poll logic with `--await` (correct integration direction); no dangling `enqueueBackgroundTask` references.
