@@ -1169,7 +1169,7 @@ test("adversarial review rejects staged-only scope to match review target select
   assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
 });
 
-test("review accepts --background while still running as a tracked review job", () => {
+test("review --background dispatches a detached worker whose result survives and is retrievable", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -1179,25 +1179,39 @@ test("review accepts --background while still running as a tracked review job", 
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const launched = run("node", [SCRIPT, "review", "--background", "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const env = buildEnv(binDir);
 
+  // --background now returns immediately with a QUEUED payload (a detached
+  // worker runs the review), instead of the inline review result. This is what
+  // lets a backgrounded review survive the dispatching turn/session ending.
+  const launched = run("node", [SCRIPT, "review", "--background", "--json"], { cwd: repo, env });
   assert.equal(launched.status, 0, launched.stderr);
   const launchPayload = JSON.parse(launched.stdout);
-  assert.equal(launchPayload.review, "Review");
-  assert.match(launchPayload.codex.stdout, /No material issues found/);
+  assert.equal(launchPayload.status, "queued");
+  assert.ok(launchPayload.jobId, "background review returns a job id");
 
-  const status = run("node", [SCRIPT, "status"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  // The detached worker drives the review to completion on its own.
+  const waited = run(
+    "node",
+    [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"],
+    { cwd: repo, env }
+  );
+  assert.equal(waited.status, 0, waited.stderr);
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed");
 
-  assert.equal(status.status, 0, status.stderr);
-  assert.match(status.stdout, /# Codex Status/);
-  assert.match(status.stdout, /Codex Review/);
-  assert.match(status.stdout, /completed/);
+  // The review job is tagged background:true (so SessionEnd preserves it) and
+  // its result stays retrievable via /codex:result (closes F2/F3 for reviews).
+  const result = run("node", [SCRIPT, "result", launchPayload.jobId, "--json"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const resultPayload = JSON.parse(result.stdout);
+  assert.equal(resultPayload.job.id, launchPayload.jobId);
+  assert.equal(resultPayload.job.status, "completed");
+  assert.match(resultPayload.storedJob.rendered ?? "", /No material issues found/);
+
+  // --await without --background is rejected (it only applies to detached runs).
+  const badAwait = run("node", [SCRIPT, "review", "--await", "--json"], { cwd: repo, env });
+  assert.equal(badAwait.status > 0, true);
+  assert.match(badAwait.stderr, /`--await` requires `--background`/);
 });
 
 test("status shows phases, hints, and the latest finished job", () => {

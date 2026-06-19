@@ -910,12 +910,16 @@ async function observeDetachedTask(cwd, job, options = {}) {
 
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "cwd"],
-    booleanOptions: ["json", "background", "wait"],
+    valueOptions: ["base", "scope", "model", "cwd", "timeout-ms", "poll-interval-ms"],
+    booleanOptions: ["json", "background", "wait", "await"],
     aliasMap: {
       m: "model"
     }
   });
+
+  if (options.await && !options.background) {
+    throw new Error("`--await` requires `--background` (it waits for a detached background review to reach a terminal state). For a foreground review, omit both flags.");
+  }
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -935,16 +939,41 @@ async function handleReviewCommand(argv, config) {
     jobClass: "review",
     summary: metadata.summary
   });
+  // executeReviewRun re-resolves the target and re-validates internally, so the
+  // detached worker only needs the raw review params carried in `request`.
+  const reviewRequest = {
+    cwd,
+    base: options.base,
+    scope: options.scope,
+    model: options.model,
+    focusText,
+    reviewName: config.reviewName
+  };
+
+  if (options.background) {
+    // Dispatch through the same detached worker the task path uses, so a
+    // backgrounded review survives the dispatching turn/session ending instead
+    // of dying silently with no result (closes F2/F3 for reviews). The worker
+    // runs executeReviewRun via jobClass dispatch in handleTaskWorker.
+    const { payload } = enqueueDetachedTask(cwd, job, reviewRequest);
+    if (options.await) {
+      await awaitJobResult(cwd, job.id, {
+        json: options.json,
+        timeoutMs: options["timeout-ms"],
+        pollIntervalMs: options["poll-interval-ms"]
+      });
+      return;
+    }
+    outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
+    return;
+  }
+
+  // Foreground (default / --wait): run inline as before.
   await runForegroundCommand(
     job,
     (progress) =>
       executeReviewRun({
-        cwd,
-        base: options.base,
-        scope: options.scope,
-        model: options.model,
-        focusText,
-        reviewName: config.reviewName,
+        ...reviewRequest,
         onProgress: progress
       }),
     { json: options.json }
@@ -1076,8 +1105,13 @@ async function handleTaskWorker(argv) {
 
   const request = storedJob.request;
   if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
+    throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
   }
+
+  // The detached worker runs either a task or a review depending on the stored
+  // job's class. executeReviewRun re-resolves the review target and re-validates
+  // internally, so a review's stored request only carries the raw review params.
+  const isReview = storedJob.jobClass === "review";
 
   const { logFile, progress } = createTrackedProgress(
     {
@@ -1095,10 +1129,9 @@ async function handleTaskWorker(argv) {
       logFile
     },
     () =>
-      executeTaskRun({
-        ...request,
-        onProgress: progress
-      }),
+      isReview
+        ? executeReviewRun({ ...request, onProgress: progress })
+        : executeTaskRun({ ...request, onProgress: progress }),
     { logFile }
   );
 }
