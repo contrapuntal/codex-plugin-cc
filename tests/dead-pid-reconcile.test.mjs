@@ -6,6 +6,7 @@ import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
   markDeadPidJobFailed,
+  readStoredJob,
   resolveResultJob
 } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { ensureStateDir, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
@@ -238,4 +239,44 @@ test("markDeadPidJobFailed reconciles a queued job whose job-file PID is null (w
 
   const snapshot = buildSingleJobSnapshot(workspace, base.id);
   assert.equal(snapshot.job.status, "failed");
+});
+
+test("a dead-pid job that captured Codex's result reconciles to COMPLETED, not failed", () => {
+  const workspace = makeTempDir();
+  ensureStateDir(workspace);
+  const old = new Date(Date.now() - 60_000).toISOString();
+  const record = {
+    id: "task-captured-then-died",
+    kind: "task",
+    kindLabel: "rescue",
+    title: "Codex Task",
+    workspaceRoot: workspace,
+    jobClass: "task",
+    summary: "captured then died",
+    createdAt: old,
+    startedAt: old,
+    updatedAt: old,
+    status: "running",
+    phase: "finalizing",
+    pid: DEAD_PID,
+    logFile: null,
+    // Checkpoint written by createJobProgressUpdater when Codex emitted its answer,
+    // just before the worker died without writing the terminal status.
+    capturedResult: { text: "VERDICT: RISK — the final answer Codex produced", capturedAt: old },
+    ...(TEST_SESSION_ID ? { sessionId: TEST_SESSION_ID } : {})
+  };
+  writeJobFile(workspace, record.id, record);
+  upsertJob(workspace, record);
+
+  const reconciled = markDeadPidJobFailed(workspace, record.id, DEAD_PID);
+  assert.equal(reconciled, true);
+
+  const stored = readStoredJob(workspace, record.id);
+  assert.equal(stored.status, "completed", "captured-result job must reconcile to completed");
+  assert.equal(stored.recoveredFromCheckpoint, true);
+  assert.match(stored.rendered ?? "", /VERDICT: RISK/);
+
+  // /codex:result picks it up as a finished job (not "still running" / failed).
+  const { job } = resolveResultJob(workspace, record.id);
+  assert.equal(job.status, "completed");
 });

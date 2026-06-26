@@ -50,6 +50,31 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
   }
 
   const completedAt = new Date().toISOString();
+
+  // If the worker captured Codex's final result before it died (a checkpoint
+  // written by createJobProgressUpdater the moment Codex emitted its answer),
+  // surface the job as COMPLETED with that answer rather than failed — the run
+  // genuinely finished; only the terminal-status write was lost (e.g. laptop
+  // sleep / dropped app-server stream / completion-handling hang).
+  const captured = latestJob.capturedResult;
+  if (captured && typeof captured.text === "string" && captured.text.trim().length > 0) {
+    const recoveredPatch = {
+      status: "completed",
+      phase: "done",
+      pid: null,
+      completedAt,
+      updatedAt: completedAt,
+      rendered:
+        typeof latestJob.rendered === "string" && latestJob.rendered.length > 0
+          ? latestJob.rendered
+          : captured.text,
+      recoveredFromCheckpoint: true
+    };
+    writeJobFile(workspaceRoot, jobId, { ...latestJob, ...recoveredPatch });
+    upsertJob(workspaceRoot, { id: jobId, ...recoveredPatch });
+    return true;
+  }
+
   const errorMessage = `Tracked process PID ${pid} exited unexpectedly without writing a terminal status.`;
 
   // writeJobFile is a raw write; bump updatedAt explicitly so that a re-sort

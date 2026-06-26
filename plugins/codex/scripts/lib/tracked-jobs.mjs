@@ -111,6 +111,18 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
+    // Checkpoint the final result the instant Codex emits it (the root assistant
+    // message or review output, carried in logBody). If the worker then freezes
+    // or dies before runTrackedJob writes the terminal status — laptop sleep, a
+    // dropped app-server stream, or a completion-handling hang — the reconciler
+    // surfaces this captured answer as COMPLETED instead of failed
+    // (markDeadPidJobFailed), so a finished Codex run is never stranded. The last
+    // such event wins, which is the final answer.
+    if (normalized.logBody && (normalized.logTitle === "Assistant message" || normalized.logTitle === "Review output")) {
+      patch.capturedResult = { text: normalized.logBody, capturedAt: nowIso() };
+      changed = true;
+    }
+
     if (!changed) {
       return;
     }
