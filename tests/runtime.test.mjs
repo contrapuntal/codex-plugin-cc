@@ -737,6 +737,56 @@ test("task --resume-last ignores running tasks from other Claude sessions", () =
   assert.match(resume.stderr, /No previous Codex task thread was found for this repository\./);
 });
 
+test("task --resume-last reconciles a dead current-session task before checking active tasks", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_SESSION_ID: "sess-current"
+  };
+  const initialRun = run("node", [SCRIPT, "task", "initial task"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(initialRun.status, 0, initialRun.stderr);
+  const threadId = JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart.threadId;
+
+  const stale = writeTrackedJob(repo, {
+    id: "task-current-dead",
+    status: "running",
+    phase: "running",
+    pid: 999_999,
+    sessionId: "sess-current",
+    threadId,
+    startedAt: "2026-03-24T20:00:00.000Z",
+    updatedAt: "2026-03-24T20:05:00.000Z"
+  });
+
+  const resume = run("node", [SCRIPT, "task", "--resume-last", "continue after dead worker"], {
+    cwd: repo,
+    env
+  });
+
+  assert.equal(resume.status, 0, `${resume.stdout}\n${resume.stderr}`);
+  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, threadId);
+  assert.equal(fakeState.lastTurnStart.prompt, "continue after dead worker");
+
+  const stored = JSON.parse(
+    fs.readFileSync(path.join(resolveStateDir(repo), "jobs", `${stale.id}.json`), "utf8")
+  );
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.pid, null);
+  assert.match(stored.errorMessage, /exited unexpectedly/);
+});
+
 test("session start hook exports the Claude session id, transcript path, and plugin data dir", () => {
   const repo = makeTempDir();
   const envFile = path.join(makeTempDir(), "claude-env.sh");

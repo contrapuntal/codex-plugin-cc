@@ -114,7 +114,7 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
  * @param {object} job
  * @returns {object}
  */
-function reconcileIfDead(workspaceRoot, job) {
+export function reconcileJobIfDead(workspaceRoot, job) {
   if (!job || !isActiveJobStatus(job.status)) {
     return job;
   }
@@ -369,7 +369,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
   // reconciliation because markDeadPidJobFailed bumps updatedAt to now, which
   // means a stale `running` job that lived near the end of the pre-sort list
   // must move to the front to survive the maxJobs slice below.
-  const jobs = sortJobsNewestFirst(rawJobs.map((job) => reconcileIfDead(workspaceRoot, job)));
+  const jobs = sortJobsNewestFirst(rawJobs.map((job) => reconcileJobIfDead(workspaceRoot, job)));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -403,7 +403,7 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
   }
 
-  const reconciled = reconcileIfDead(workspaceRoot, selected);
+  const reconciled = reconcileJobIfDead(workspaceRoot, selected);
 
   return {
     workspaceRoot,
@@ -419,7 +419,7 @@ export function resolveResultJob(cwd, reference) {
   // running" forever when the worker has died without writing a terminal status.
   // The status read paths already reconcile; result must too (#184 + #347
   // composition gap — a dead worker otherwise strands result until a status read).
-  const jobs = rawJobs.map((job) => reconcileIfDead(workspaceRoot, job));
+  const jobs = rawJobs.map((job) => reconcileJobIfDead(workspaceRoot, job));
   const selected = matchJobReference(
     jobs,
     reference,
