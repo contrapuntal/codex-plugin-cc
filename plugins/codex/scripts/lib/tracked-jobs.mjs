@@ -5,20 +5,55 @@ import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
-// Hard ceiling for any single tracked job. Default 30 minutes is generous
-// enough for long Codex turns but bounded so a hung captureTurn cannot keep
-// the companion process alive forever. Override via CODEX_COMPANION_JOB_TIMEOUT_MS.
-const DEFAULT_JOB_TIMEOUT_MS = 30 * 60 * 1000;
+// A tracked job may run indefinitely while Codex keeps emitting structured
+// progress. This threshold only bounds how long the runner may remain silent.
+const DEFAULT_JOB_INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_INACTIVITY_CLEANUP_TIMEOUT_MS = 5_000;
 
-function resolveJobTimeoutMs(options = {}) {
+function resolveJobInactivityTimeoutMs(options = {}) {
   if (Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
     return options.timeoutMs;
   }
-  const fromEnv = Number(process.env.CODEX_COMPANION_JOB_TIMEOUT_MS);
-  if (Number.isFinite(fromEnv) && fromEnv > 0) {
-    return fromEnv;
+  const env = options.env ?? process.env;
+  const fromInactivityEnv = Number(env.CODEX_COMPANION_JOB_INACTIVITY_TIMEOUT_MS);
+  if (Number.isFinite(fromInactivityEnv) && fromInactivityEnv > 0) {
+    return fromInactivityEnv;
   }
-  return DEFAULT_JOB_TIMEOUT_MS;
+  // Preserve existing installations that already override the old hard limit.
+  const fromLegacyEnv = Number(env.CODEX_COMPANION_JOB_TIMEOUT_MS);
+  if (Number.isFinite(fromLegacyEnv) && fromLegacyEnv > 0) {
+    return fromLegacyEnv;
+  }
+  return DEFAULT_JOB_INACTIVITY_TIMEOUT_MS;
+}
+
+function formatDuration(timeoutMs) {
+  if (timeoutMs < 1_000) {
+    return `${timeoutMs}ms`;
+  }
+  return `${Math.round(timeoutMs / 1_000)}s`;
+}
+
+async function runBoundedCleanup(cleanup, timeoutMs) {
+  if (typeof cleanup !== "function") {
+    return;
+  }
+
+  let timeoutHandle = null;
+  try {
+    await Promise.race([
+      Promise.resolve().then(cleanup),
+      new Promise((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new Error(`Inactivity cleanup did not finish within ${formatDuration(timeoutMs)}.`));
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+    }
+  }
 }
 
 export function nowIso() {
@@ -111,14 +146,14 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       changed = true;
     }
 
-    // Checkpoint the final result the instant Codex emits it (the root assistant
-    // message or review output, carried in logBody). If the worker then freezes
-    // or dies before runTrackedJob writes the terminal status — laptop sleep, a
-    // dropped app-server stream, or a completion-handling hang — the reconciler
-    // surfaces this captured answer as COMPLETED instead of failed
-    // (markDeadPidJobFailed), so a finished Codex run is never stranded. The last
-    // such event wins, which is the final answer.
-    if (normalized.logBody && (normalized.logTitle === "Assistant message" || normalized.logTitle === "Review output")) {
+    // Checkpoint only terminal root output. Root assistant commentary uses the
+    // same title but does not have the finalizing phase; treating it as a final
+    // result can falsely complete a dead or interrupted worker during recovery.
+    if (
+      normalized.phase === "finalizing" &&
+      normalized.logBody &&
+      (normalized.logTitle === "Assistant message" || normalized.logTitle === "Review output")
+    ) {
       patch.capturedResult = { text: normalized.logBody, capturedAt: nowIso() };
       changed = true;
     }
@@ -179,26 +214,45 @@ export async function runTrackedJob(job, runner, options = {}) {
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
   upsertJob(job.workspaceRoot, runningRecord);
 
-  // Race the runner against a hard timeout. If captureTurn or any other
-  // long-poll inside the runner hangs (e.g. underlying app-server died and
-  // never produced a terminal event), this guarantees the companion exits
-  // and the job transitions to a terminal status. See: openai/codex-plugin-cc#183.
-  const timeoutMs = resolveJobTimeoutMs(options);
+  const timeoutMs = resolveJobInactivityTimeoutMs(options);
   let timeoutHandle = null;
+  let inactive = false;
+  let settled = false;
+  let rejectForInactivity;
+  let inactivityError = null;
   const timeoutPromise = new Promise((_resolve, reject) => {
-    timeoutHandle = setTimeout(() => {
-      reject(
-        new Error(
-          `Tracked job ${job.id} exceeded the ${Math.round(timeoutMs / 1000)}s hard timeout. ` +
-            "The runner did not produce a terminal status. Set CODEX_COMPANION_JOB_TIMEOUT_MS to adjust."
-        )
-      );
-    }, timeoutMs);
-    timeoutHandle.unref?.();
+    rejectForInactivity = reject;
   });
 
+  const armInactivityWatchdog = () => {
+    if (inactive || settled) {
+      return;
+    }
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+    }
+    timeoutHandle = setTimeout(() => {
+      inactive = true;
+      timeoutHandle = null;
+      inactivityError = new Error(
+        `Tracked job ${job.id} was inactive for ${formatDuration(timeoutMs)}. ` +
+          "No structured Codex progress was received. " +
+          "Set CODEX_COMPANION_JOB_INACTIVITY_TIMEOUT_MS to adjust."
+      );
+      rejectForInactivity(inactivityError);
+    }, timeoutMs);
+    timeoutHandle.unref?.();
+  };
+
+  const reportActivity = () => {
+    armInactivityWatchdog();
+  };
+
+  armInactivityWatchdog();
+
   try {
-    const execution = await Promise.race([runner(), timeoutPromise]);
+    const execution = await Promise.race([Promise.resolve().then(() => runner(reportActivity)), timeoutPromise]);
+    settled = true;
     if (timeoutHandle) {
       clearTimeout(timeoutHandle);
       timeoutHandle = null;
@@ -229,9 +283,25 @@ export async function runTrackedJob(job, runner, options = {}) {
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
+    settled = true;
     if (timeoutHandle) {
       clearTimeout(timeoutHandle);
       timeoutHandle = null;
+    }
+    if (error === inactivityError) {
+      try {
+        await runBoundedCleanup(
+          options.onInactivity,
+          Number.isFinite(options.cleanupTimeoutMs) && options.cleanupTimeoutMs > 0
+            ? options.cleanupTimeoutMs
+            : DEFAULT_INACTIVITY_CLEANUP_TIMEOUT_MS
+        );
+      } catch (cleanupError) {
+        appendLogLine(
+          options.logFile ?? job.logFile ?? null,
+          cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+        );
+      }
     }
     const errorMessage = error instanceof Error ? error.message : String(error);
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;

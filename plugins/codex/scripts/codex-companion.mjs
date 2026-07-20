@@ -668,6 +668,40 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
+function addTrackedActivity(progress, reportActivity) {
+  return (event) => {
+    reportActivity();
+    progress?.(event);
+  };
+}
+
+function createTrackedInactivityHandler(job, options = {}) {
+  const cwd = options.cwd ?? job.workspaceRoot;
+  const logFile = options.logFile ?? job.logFile ?? null;
+
+  return async () => {
+    const latest = readStoredJob(job.workspaceRoot, job.id) ?? job;
+    const threadId = latest.threadId ?? job.threadId ?? null;
+    const turnId = latest.turnId ?? job.turnId ?? null;
+    const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+
+    if (interrupt.interrupted) {
+      appendLogLine(
+        logFile,
+        `Requested Codex turn interrupt after inactivity for ${turnId} on ${threadId}.`
+      );
+      return;
+    }
+
+    appendLogLine(
+      logFile,
+      interrupt.attempted
+        ? `Codex turn interrupt after inactivity failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+        : `Skipped Codex turn interrupt after inactivity${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+    );
+  };
+}
+
 function buildTaskJob(workspaceRoot, taskMetadata, write) {
   return createCompanionJob({
     prefix: "task",
@@ -739,7 +773,17 @@ async function runForegroundCommand(job, runner, options = {}) {
     logFile: options.logFile,
     stderr: !options.json
   });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
+  const execution = await runTrackedJob(
+    job,
+    (reportActivity) => runner(addTrackedActivity(progress, reportActivity)),
+    {
+      logFile,
+      onInactivity: createTrackedInactivityHandler(job, {
+        cwd: options.cwd ?? job.workspaceRoot,
+        logFile
+      })
+    }
+  );
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -1182,11 +1226,24 @@ async function handleTaskWorker(argv) {
       workspaceRoot,
       logFile
     },
-    () =>
+    (reportActivity) =>
       isReview
-        ? executeReviewRun({ ...request, onProgress: progress })
-        : executeTaskRun({ ...request, onProgress: progress }),
-    { logFile }
+        ? executeReviewRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) })
+        : executeTaskRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) }),
+    {
+      logFile,
+      onInactivity: createTrackedInactivityHandler(
+        {
+          ...storedJob,
+          workspaceRoot,
+          logFile
+        },
+        {
+          cwd: request.cwd ?? cwd,
+          logFile
+        }
+      )
+    }
   );
 }
 

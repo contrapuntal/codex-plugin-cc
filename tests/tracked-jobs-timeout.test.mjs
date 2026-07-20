@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { makeTempDir } from "./helpers.mjs";
 import { runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 import { listJobs } from "../plugins/codex/scripts/lib/state.mjs";
 
-test("runTrackedJob enforces a hard timeout when the runner hangs", async () => {
+test("runTrackedJob fails an inactive runner and invokes cleanup once", async () => {
   const workspace = makeTempDir();
   const job = {
     id: "task-hang-1",
@@ -30,12 +31,20 @@ test("runTrackedJob enforces a hard timeout when the runner hangs", async () => 
     new Promise((resolve) => {
       resolveRunner = resolve;
     });
+  let cleanupCalls = 0;
 
   try {
     await assert.rejects(
-      () => runTrackedJob(job, hangingRunner, { timeoutMs: 50 }),
-      /exceeded the .+ hard timeout/
+      () =>
+        runTrackedJob(job, hangingRunner, {
+          timeoutMs: 50,
+          onInactivity: async () => {
+            cleanupCalls += 1;
+          }
+        }),
+      /inactive for .+ No structured Codex progress was received/
     );
+    assert.equal(cleanupCalls, 1);
 
     const jobs = listJobs(workspace);
     const stored = jobs.find((entry) => entry.id === "task-hang-1");
@@ -43,12 +52,52 @@ test("runTrackedJob enforces a hard timeout when the runner hangs", async () => 
     assert.equal(stored.status, "failed");
     assert.equal(stored.phase, "failed");
     assert.equal(stored.pid, null);
-    assert.match(stored.errorMessage ?? "", /hard timeout/);
+    assert.match(stored.errorMessage ?? "", /inactive for/);
   } finally {
     // Drain the leaked runner promise and free the event loop.
     resolveRunner?.({ exitStatus: 1, payload: null, rendered: "", summary: "drained" });
     clearInterval(keepAlive);
   }
+});
+
+test("runTrackedJob allows total runtime beyond the threshold while progress continues", async () => {
+  const workspace = makeTempDir();
+  const job = {
+    id: "task-progress-1",
+    kind: "task",
+    kindLabel: "rescue",
+    title: "Long progressing task",
+    workspaceRoot: workspace,
+    jobClass: "task",
+    summary: "test job",
+    write: false,
+    createdAt: new Date().toISOString()
+  };
+
+  const startedAt = Date.now();
+  const result = await runTrackedJob(
+    job,
+    async (reportActivity) => {
+      for (let index = 0; index < 5; index += 1) {
+        await delay(30);
+        reportActivity();
+      }
+      return {
+        exitStatus: 0,
+        threadId: "thread-progress",
+        turnId: "turn-progress",
+        payload: { ok: true },
+        rendered: "ok",
+        summary: "summary"
+      };
+    },
+    { timeoutMs: 100 }
+  );
+
+  assert.ok(Date.now() - startedAt >= 140, "test runtime should exceed the inactivity threshold");
+  assert.equal(result.exitStatus, 0);
+  const stored = listJobs(workspace).find((entry) => entry.id === job.id);
+  assert.equal(stored.status, "completed");
 });
 
 test("runTrackedJob still records a normal completion when the runner settles in time", async () => {

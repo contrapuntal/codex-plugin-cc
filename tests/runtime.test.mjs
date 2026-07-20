@@ -2177,6 +2177,67 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
+test("an inactive background task interrupts its app-server turn before failing", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "interruptible-slow-task");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_JOB_INACTIVITY_TIMEOUT_MS: "2000",
+    // Keep the legacy value short so this test fails quickly against the old
+    // hard-timeout implementation as well.
+    CODEX_COMPANION_JOB_TIMEOUT_MS: "2000"
+  };
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+  });
+
+  const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate a silent worker"], {
+    cwd: repo,
+    env
+  });
+  assert.equal(launched.status, 0, launched.stderr);
+  const jobId = JSON.parse(launched.stdout).jobId;
+  const stateDir = resolveStateDir(repo);
+
+  const failedJob = await waitFor(() => {
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+    const job = state.jobs.find((candidate) => candidate.id === jobId);
+    return job?.status === "failed" ? job : null;
+  }, { timeoutMs: 15000 });
+
+  assert.match(failedJob.errorMessage ?? "", /inactive for/);
+  assert.ok(failedJob.threadId);
+  assert.ok(failedJob.turnId);
+
+  await waitFor(() => {
+    const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+    return fakeState.lastInterrupt ?? null;
+  });
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.deepEqual(fakeState.lastInterrupt, {
+    threadId: failedJob.threadId,
+    turnId: failedJob.turnId
+  });
+
+  const stored = JSON.parse(
+    fs.readFileSync(path.join(stateDir, "jobs", `${jobId}.json`), "utf8")
+  );
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.pid, null);
+  assert.match(fs.readFileSync(stored.logFile, "utf8"), /Requested Codex turn interrupt after inactivity/);
+});
+
 test("session end retains terminal job records but purges still-running jobs for the ending session", async (t) => {
   const repo = makeTempDir();
   initGitRepo(repo);
