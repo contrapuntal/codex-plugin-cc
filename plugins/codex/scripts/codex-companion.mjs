@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -23,6 +22,7 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
+import { spawnDetachedProcess } from "./lib/detached-worker.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
@@ -38,8 +38,10 @@ import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
   isStreamableProgressLine,
+  markActiveJobFailed,
   readStoredJob,
   reconcileJobIfDead,
+  registerWorkerCrashGuard,
   resolveCancelableJob,
   resolveResultJob,
   sortJobsNewestFirst
@@ -791,17 +793,18 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
+function spawnDetachedTaskWorker(cwd, jobId, logFile, onError) {
   const scriptPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
-  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
-    cwd,
-    env: process.env,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true
-  });
-  child.unref();
-  return child;
+  return spawnDetachedProcess(
+    process.execPath,
+    [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId],
+    {
+      cwd,
+      env: process.env,
+      logFile,
+      onError
+    }
+  );
 }
 
 function enqueueDetachedTask(cwd, job, request) {
@@ -822,7 +825,30 @@ function enqueueDetachedTask(cwd, job, request) {
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
+  let child = null;
+  const recordSpawnFailure = (error) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    const errorMessage = `Failed to start detached worker for ${job.id}: ${detail}`;
+    try {
+      if (markActiveJobFailed(job.workspaceRoot, job.id, child?.pid ?? null, errorMessage)) {
+        appendLogLine(logFile, errorMessage);
+      }
+    } catch {
+      // Preserve the original spawn failure if diagnostic persistence also fails.
+    }
+  };
+
+  try {
+    child = spawnDetachedTaskWorker(cwd, job.id, logFile, recordSpawnFailure);
+  } catch (error) {
+    recordSpawnFailure(error);
+    throw error;
+  }
+  if (child.pid == null) {
+    const error = new Error("The detached worker process did not return a PID.");
+    recordSpawnFailure(error);
+    throw error;
+  }
   if (child.pid != null) {
     // Record the worker pid so /codex:cancel can reach a job that has not
     // transitioned to "running" yet. child.pid is the worker's own process.pid,
@@ -1193,58 +1219,78 @@ async function handleTaskWorker(argv) {
     throw new Error(`No stored job found for ${options["job-id"]}.`);
   }
 
-  const request = storedJob.request;
-  if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
-  }
+  const unregisterCrashGuard = registerWorkerCrashGuard({
+    workspaceRoot,
+    jobId: options["job-id"],
+    logFile: storedJob.logFile ?? null
+  });
+  try {
+    const request = storedJob.request;
+    if (!request || typeof request !== "object") {
+      throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
+    }
 
-  // The detached worker runs either a task or a review depending on the stored
-  // job's class. Dispatch explicitly and refuse an unknown/missing class rather
-  // than silently running it as a task. executeReviewRun re-resolves the review
-  // target and re-validates internally, so a review's stored request only carries
-  // the raw review params.
-  const jobClass = storedJob.jobClass;
-  if (jobClass !== "review" && jobClass !== "task") {
-    throw new Error(
-      `Stored job ${options["job-id"]} has an unrecognized jobClass "${jobClass ?? "<missing>"}"; cannot dispatch the detached worker.`
+    // The detached worker runs either a task or a review depending on the stored
+    // job's class. Dispatch explicitly and refuse an unknown/missing class rather
+    // than silently running it as a task. executeReviewRun re-resolves the review
+    // target and re-validates internally, so a review's stored request only carries
+    // the raw review params.
+    const jobClass = storedJob.jobClass;
+    if (jobClass !== "review" && jobClass !== "task") {
+      throw new Error(
+        `Stored job ${options["job-id"]} has an unrecognized jobClass "${jobClass ?? "<missing>"}"; cannot dispatch the detached worker.`
+      );
+    }
+    const isReview = jobClass === "review";
+
+    const { logFile, progress } = createTrackedProgress(
+      {
+        ...storedJob,
+        workspaceRoot
+      },
+      {
+        logFile: storedJob.logFile ?? null
+      }
     );
+    await runTrackedJob(
+      {
+        ...storedJob,
+        workspaceRoot,
+        logFile
+      },
+      (reportActivity) =>
+        isReview
+          ? executeReviewRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) })
+          : executeTaskRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) }),
+      {
+        logFile,
+        onInactivity: createTrackedInactivityHandler(
+          {
+            ...storedJob,
+            workspaceRoot,
+            logFile
+          },
+          {
+            cwd: request.cwd ?? cwd,
+            logFile
+          }
+        )
+      }
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const errorMessage = `Detached worker failed before completing: ${detail}`;
+    try {
+      if (markActiveJobFailed(workspaceRoot, options["job-id"], process.pid, errorMessage)) {
+        appendLogLine(storedJob.logFile ?? null, errorMessage);
+      }
+    } catch {
+      // Preserve the original worker failure if diagnostic persistence also fails.
+    }
+    throw error;
+  } finally {
+    unregisterCrashGuard();
   }
-  const isReview = jobClass === "review";
-
-  const { logFile, progress } = createTrackedProgress(
-    {
-      ...storedJob,
-      workspaceRoot
-    },
-    {
-      logFile: storedJob.logFile ?? null
-    }
-  );
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    (reportActivity) =>
-      isReview
-        ? executeReviewRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) })
-        : executeTaskRun({ ...request, onProgress: addTrackedActivity(progress, reportActivity) }),
-    {
-      logFile,
-      onInactivity: createTrackedInactivityHandler(
-        {
-          ...storedJob,
-          workspaceRoot,
-          logFile
-        },
-        {
-          cwd: request.cwd ?? cwd,
-          logFile
-        }
-      )
-    }
-  );
 }
 
 async function handleStatus(argv) {

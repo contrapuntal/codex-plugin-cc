@@ -148,6 +148,18 @@ class AppServerClientBase {
       return;
     }
 
+    if (message.method === "notifications/broker/shuttingDown") {
+      const reason = message.params?.reason;
+      if (typeof reason === "string" && reason.trim()) {
+        // The broker sends the underlying app-server exit detail immediately
+        // before closing the socket. Preserve it so the turn-level exit race
+        // can report the real crash/exit reason instead of a generic closed
+        // connection. The socket close remains responsible for resolving
+        // exitPromise and rejecting any pending requests.
+        this.exitError = createProtocolError(reason.trim(), message.params);
+      }
+    }
+
     if (message.method && this.notificationHandler) {
       this.notificationHandler(/** @type {AppServerNotification} */ (message));
     }

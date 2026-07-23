@@ -1087,6 +1087,93 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   assert.match(resultPayload.storedJob.rendered, /Handled the requested task/);
 });
 
+test("task-worker terminalizes a queued job when stored preflight validation fails", () => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const jobId = "task-invalid-worker-request";
+  const logFile = path.join(resolveStateDir(repo), "jobs", `${jobId}.log`);
+  writeTrackedJob(
+    repo,
+    {
+      id: jobId,
+      status: "queued",
+      phase: "queued",
+      pid: null,
+      background: true,
+      jobClass: "unknown"
+    },
+    {
+      workspaceRoot: repo,
+      logFile,
+      request: { cwd: repo, prompt: "should never run" }
+    }
+  );
+  fs.writeFileSync(logFile, "[2026-03-24T20:00:00.000Z] Queued for execution.\n", "utf8");
+
+  const worker = run(
+    "node",
+    [SCRIPT, "task-worker", "--cwd", repo, "--job-id", jobId],
+    { cwd: repo }
+  );
+  assert.equal(worker.status, 1);
+  assert.match(worker.stderr, /unrecognized jobClass "unknown"/);
+
+  const stored = JSON.parse(
+    fs.readFileSync(path.join(resolveStateDir(repo), "jobs", `${jobId}.json`), "utf8")
+  );
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.pid, null);
+  assert.match(stored.errorMessage ?? "", /unrecognized jobClass "unknown"/);
+});
+
+test("background task fails promptly when the app-server exits mid-turn", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "app-server-exits-mid-turn");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = buildEnv(binDir);
+  t.after(() => {
+    run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    });
+  });
+
+  const launched = run(
+    "node",
+    [SCRIPT, "task", "--background", "--json", "exercise app-server exit handling"],
+    { cwd: repo, env }
+  );
+  assert.equal(launched.status, 0, launched.stderr);
+  const jobId = JSON.parse(launched.stdout).jobId;
+  const stateDir = resolveStateDir(repo);
+
+  const failedJob = await waitFor(() => {
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+    const job = state.jobs.find((candidate) => candidate.id === jobId);
+    return job?.status === "failed" ? job : null;
+  }, { timeoutMs: 15000 });
+
+  assert.match(failedJob.errorMessage ?? "", /app-server exited unexpectedly.*exit 86/i);
+  const stored = JSON.parse(
+    fs.readFileSync(path.join(stateDir, "jobs", `${jobId}.json`), "utf8")
+  );
+  assert.equal(stored.status, "failed");
+  assert.equal(stored.pid, null);
+  const log = fs.readFileSync(stored.logFile, "utf8");
+  assert.match(log, /app-server disconnected mid-turn/i);
+  assert.match(log, /exit 86/i);
+});
+
 test("await prints a completed job result", () => {
   const workspace = makeTempDir();
   writeTrackedJob(

@@ -9,6 +9,7 @@ export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 // progress. This threshold only bounds how long the runner may remain silent.
 const DEFAULT_JOB_INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_INACTIVITY_CLEANUP_TIMEOUT_MS = 5_000;
+const MAX_EXECUTION_ERROR_MESSAGE_LENGTH = 2_000;
 
 function resolveJobInactivityTimeoutMs(options = {}) {
   if (Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
@@ -202,6 +203,27 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
+function deriveExecutionErrorMessage(execution) {
+  const candidates = [
+    execution?.errorMessage,
+    execution?.payload?.error?.message,
+    execution?.payload?.message,
+    execution?.summary,
+    execution?.rendered
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || !candidate.trim()) {
+      continue;
+    }
+    const normalized = candidate.trim();
+    if (normalized.length <= MAX_EXECUTION_ERROR_MESSAGE_LENGTH) {
+      return normalized;
+    }
+    return `${normalized.slice(0, MAX_EXECUTION_ERROR_MESSAGE_LENGTH - 3)}...`;
+  }
+  return `Codex execution exited with status ${execution?.exitStatus ?? "unknown"}.`;
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   const runningRecord = {
     ...job,
@@ -258,6 +280,8 @@ export async function runTrackedJob(job, runner, options = {}) {
       timeoutHandle = null;
     }
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+    const errorMessage =
+      completionStatus === "failed" ? deriveExecutionErrorMessage(execution) : null;
     const completedAt = nowIso();
     writeJobFile(job.workspaceRoot, job.id, {
       ...runningRecord,
@@ -267,6 +291,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       pid: null,
       phase: completionStatus === "completed" ? "done" : "failed",
       completedAt,
+      errorMessage,
       result: execution.payload,
       rendered: execution.rendered
     });
@@ -278,7 +303,8 @@ export async function runTrackedJob(job, runner, options = {}) {
       summary: execution.summary,
       phase: completionStatus === "completed" ? "done" : "failed",
       pid: null,
-      completedAt
+      completedAt,
+      errorMessage
     });
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;

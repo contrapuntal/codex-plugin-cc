@@ -5,6 +5,7 @@ import { makeTempDir } from "./helpers.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  markActiveJobFailed,
   markDeadPidJobFailed,
   readStoredJob,
   resolveResultJob
@@ -55,6 +56,28 @@ test("markDeadPidJobFailed transitions a running job to failed", () => {
   assert.equal(snapshot.job.phase, "failed");
   assert.equal(snapshot.job.pid, null);
   assert.match(snapshot.job.errorMessage ?? "", /exited unexpectedly/);
+});
+
+test("markActiveJobFailed persists a concrete worker failure for an active matching job", () => {
+  const workspace = makeTempDir();
+  seedRunningJobWithDeadPid(workspace, "task-worker-failure", process.pid);
+
+  const reconciled = markActiveJobFailed(
+    workspace,
+    "task-worker-failure",
+    process.pid,
+    "Detached worker failed before startup: invalid request payload."
+  );
+  assert.equal(reconciled, true);
+
+  const snapshot = buildSingleJobSnapshot(workspace, "task-worker-failure");
+  assert.equal(snapshot.job.status, "failed");
+  assert.equal(snapshot.job.phase, "failed");
+  assert.equal(snapshot.job.pid, null);
+  assert.equal(
+    snapshot.job.errorMessage,
+    "Detached worker failed before startup: invalid request payload."
+  );
 });
 
 test("markDeadPidJobFailed is a no-op when the job already finished", () => {

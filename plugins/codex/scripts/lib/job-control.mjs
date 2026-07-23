@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { getConfig, listJobs, readJobFile, resolveJobFile, upsertJob, writeJobFile } from "./state.mjs";
 import { isProcessAlive } from "./process.mjs";
-import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { appendLogLine, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -14,16 +14,17 @@ function isActiveJobStatus(status) {
 }
 
 /**
- * Marks a job as failed when its tracked process has died unexpectedly.
+ * Marks an active job as failed with a caller-supplied error.
  * Re-reads the latest persisted state from disk before writing to guard
  * against races where the job completes legitimately at the same moment.
  *
  * @param {string} workspaceRoot
  * @param {string} jobId
- * @param {number} pid - The PID we observed as dead
+ * @param {number|null} pid - The worker PID associated with the failure
+ * @param {string} errorMessage
  * @returns {boolean} true if the job was reconciled, false if skipped
  */
-export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
+export function markActiveJobFailed(workspaceRoot, jobId, pid, errorMessage) {
   const jobFile = resolveJobFile(workspaceRoot, jobId);
 
   let latestJob;
@@ -38,14 +39,17 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
     return false;
   }
 
-  // Only overwrite if the persisted PID still matches what we observed as dead.
+  // Only overwrite if the persisted PID still matches the worker we observed.
   // This guards against a job that legitimately restarted with a new PID between
   // our liveness probe and the write. A queued detached job whose worker died
   // before booting has a null job-file PID (the worker PID lives only in
   // state.json, written post-spawn to avoid clobbering the worker's own status
   // writes); accept that case so such jobs still reconcile instead of stranding
   // `task --background --await` until timeout (#347 + queued-worker-death).
-  if (latestJob.pid != null && latestJob.pid !== pid) {
+  if (
+    (pid == null && latestJob.pid != null) ||
+    (pid != null && latestJob.pid != null && latestJob.pid !== pid)
+  ) {
     return false;
   }
 
@@ -75,8 +79,6 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
     return true;
   }
 
-  const errorMessage = `Tracked process PID ${pid} exited unexpectedly without writing a terminal status.`;
-
   // writeJobFile is a raw write; bump updatedAt explicitly so that a re-sort
   // after reconciliation moves the freshly-failed job to the front of the
   // newest-first list (otherwise it stays in its pre-reconciliation slot and
@@ -101,6 +103,76 @@ export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
   });
 
   return true;
+}
+
+/**
+ * Marks a job as failed when its tracked process has died unexpectedly.
+ *
+ * @param {string} workspaceRoot
+ * @param {string} jobId
+ * @param {number} pid - The PID we observed as dead
+ * @returns {boolean} true if the job was reconciled, false if skipped
+ */
+export function markDeadPidJobFailed(workspaceRoot, jobId, pid) {
+  return markActiveJobFailed(
+    workspaceRoot,
+    jobId,
+    pid,
+    `Tracked process PID ${pid} exited unexpectedly without writing a terminal status.`
+  );
+}
+
+function describeWorkerCrash(reason) {
+  if (reason instanceof Error) {
+    return reason.message || reason.name;
+  }
+  return String(reason ?? "unknown failure");
+}
+
+/**
+ * Installs last-resort process guards for a detached worker. The handlers use
+ * synchronous state/log writes and then terminate immediately so an otherwise
+ * fatal error cannot strand the job in an active state.
+ *
+ * @param {{workspaceRoot: string, jobId: string, logFile?: string|null, pid?: number}} options
+ * @returns {() => void} removes the installed handlers
+ */
+export function registerWorkerCrashGuard(options) {
+  const pid = options.pid ?? process.pid;
+  let handlingCrash = false;
+
+  const handleCrash = (kind, reason) => {
+    if (handlingCrash) {
+      process.exit(1);
+    }
+    handlingCrash = true;
+
+    const errorMessage = `Detached worker ${kind}: ${describeWorkerCrash(reason)}`;
+    try {
+      markActiveJobFailed(options.workspaceRoot, options.jobId, pid, errorMessage);
+    } catch {
+      // The original crash remains authoritative even if state persistence fails.
+    }
+    try {
+      appendLogLine(options.logFile ?? null, errorMessage);
+      if (reason instanceof Error && reason.stack) {
+        appendLogLine(options.logFile ?? null, reason.stack);
+      }
+    } catch {
+      // Never obscure the original worker crash with a diagnostic write error.
+    }
+    process.exit(1);
+  };
+
+  const onUncaughtException = (error) => handleCrash("uncaught exception", error);
+  const onUnhandledRejection = (reason) => handleCrash("unhandled rejection", reason);
+  process.once("uncaughtException", onUncaughtException);
+  process.once("unhandledRejection", onUnhandledRejection);
+
+  return () => {
+    process.off("uncaughtException", onUncaughtException);
+    process.off("unhandledRejection", onUnhandledRejection);
+  };
 }
 
 /**
