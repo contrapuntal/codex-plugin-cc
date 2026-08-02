@@ -1,5 +1,12 @@
 # Codex plugin for Claude Code
 
+> [!IMPORTANT]
+> **These fixes have not been upstreamed yet.** The `apply-result-fixes` branch
+> contains an unofficial local patch set addressing reliability issues that can
+> prevent Codex jobs from returning results. See
+> [RESULT-FIXES.md](./RESULT-FIXES.md) for the applied fixes, verification, and
+> known gaps.
+
 Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
 
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
